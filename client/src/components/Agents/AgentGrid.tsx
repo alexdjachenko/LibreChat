@@ -11,6 +11,7 @@ import { DEFAULT_SORT_OPTION } from './SortDropdown';
 import { NoMatches } from '~/components/ui';
 import GridSkeleton from './GridSkeleton';
 import ErrorDisplay from './ErrorDisplay';
+import { cn } from '~/utils';
 
 interface AgentGridProps {
   category: string;
@@ -23,6 +24,8 @@ interface AgentGridProps {
   mine?: 0 | 1;
   /** Clears the search, offered when it is what left the grid empty. */
   onClearSearch?: () => void;
+  /** Inside a page that has other content, so an empty grid does not claim the viewport. */
+  compact?: boolean;
 }
 
 /**
@@ -36,6 +39,7 @@ const AgentGrid: React.FC<AgentGridProps> = ({
   sort,
   mine,
   onClearSearch,
+  compact,
 }) => {
   const localize = useLocalize();
 
@@ -382,7 +386,10 @@ const AgentGrid: React.FC<AgentGridProps> = ({
     listPlaceholder = (
       /* The same states the workspace sections show, centered in what is left of the page. */
       <div
-        className="flex min-h-[calc(100dvh-14rem)] flex-col items-center justify-center"
+        className={cn(
+          'flex flex-col items-center justify-center',
+          compact ? 'py-8' : 'min-h-[calc(100dvh-14rem)]',
+        )}
         role="status"
         aria-live="polite"
         aria-label={

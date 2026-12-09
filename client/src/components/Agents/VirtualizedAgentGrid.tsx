@@ -227,11 +227,22 @@ export default function VirtualizedAgentGrid({
       layoutRef.current = next;
       setLayout(next);
     };
-    updateLayout();
     const observer = new ResizeObserver(updateLayout);
-    observer.observe(listElement);
-    observer.observe(frame);
-    return () => observer.disconnect();
+    /* Content above the grid (a banner, a rail) moves it without resizing it or the frame. */
+    const observeChildren = () => {
+      observer.disconnect();
+      observer.observe(listElement);
+      observer.observe(frame);
+      Array.from(frame.children).forEach((child) => observer.observe(child));
+      updateLayout();
+    };
+    observeChildren();
+    const mutations = new MutationObserver(observeChildren);
+    mutations.observe(frame, { childList: true });
+    return () => {
+      observer.disconnect();
+      mutations.disconnect();
+    };
   }, [listElement, scrollElementRef, virtualizer]);
 
   useLayoutEffect(() => {
