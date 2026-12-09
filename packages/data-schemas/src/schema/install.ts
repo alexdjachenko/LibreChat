@@ -23,5 +23,13 @@ installSchema.index({ tenantId: 1, userId: 1, listingId: 1 }, { unique: true });
 /** Takedown and update fan-out walk a listing's installs by `_id`. */
 installSchema.index({ tenantId: 1, listingId: 1, state: 1 });
 installSchema.index({ tenantId: 1, state: 1, updatedAt: 1 });
+/**
+ * The repair sweep claims stale pending rows across tenants as system work, so it needs a
+ * state-first index; `pending` rows are rare and short lived, which keeps this one small.
+ */
+installSchema.index(
+  { state: 1, updatedAt: 1 },
+  { partialFilterExpression: { state: { $eq: 'pending' } } },
+);
 
 export default installSchema;
