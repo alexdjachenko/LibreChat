@@ -1,0 +1,401 @@
+import { Types } from 'mongoose';
+import { ResourceType, PermissionBits, ListingErrorCodes } from 'librechat-data-provider';
+import type { InstallState } from 'librechat-data-provider';
+import type { Model } from 'mongoose';
+import type { AclPrincipal, ListingPrincipal } from './listingBrowse';
+import type { IInstall, IListing, IListingVersion } from '~/types';
+import { toAcl } from './listingBrowse';
+
+type Id = string | Types.ObjectId;
+
+/** An install row with plain string ids, so callers never see the storage engine's id type. */
+export type InstallRecord = Omit<
+  IInstall,
+  '_id' | 'userId' | 'listingId' | 'versionId' | 'targetId'
+> & {
+  _id: string;
+  userId: string;
+  listingId: string;
+  versionId: string;
+  targetId: string;
+};
+type InstallRow = InstallRecord;
+export type InstalledRef = Pick<InstallRecord, 'listingId' | 'targetType' | 'targetId'>;
+type Principal = ListingPrincipal;
+
+const toRecord = (row: IInstall): InstallRecord => ({
+  ...row,
+  _id: row._id.toString(),
+  userId: row.userId.toString(),
+  listingId: row.listingId.toString(),
+  versionId: row.versionId.toString(),
+  targetId: row.targetId.toString(),
+});
+
+const toId = (id: Id): Types.ObjectId | null =>
+  Types.ObjectId.isValid(id) ? new Types.ObjectId(id.toString()) : null;
+
+/** States whose copy exists, so the listing's install count includes them. */
+export const COUNTED_INSTALL_STATES: readonly InstallState[] = [
+  'active',
+  'needs_auth',
+  'orphaned',
+  'disabled',
+];
+
+/** The approved version an install is built from. */
+export type InstallableVersion = Pick<
+  IListingVersion,
+  'version' | 'payload' | 'capabilities' | 'files'
+> & { _id: Types.ObjectId };
+
+export interface InstallableListing {
+  listing: Pick<IListing, 'kind' | 'ownerId' | 'card'> & { _id: Types.ObjectId };
+  version: InstallableVersion;
+}
+
+export type InstallableResult =
+  | { ok: true; value: InstallableListing }
+  | { ok: false; error: { code: typeof ListingErrorCodes.NOT_FOUND } };
+
+export interface InstallStatusRecord {
+  install: InstallRow | null;
+  /** The installed version number. */
+  version?: number;
+  /** The latest approved version of a listing that still accepts installs. */
+  latest?: { _id: string; version: number };
+}
+
+export interface BeginInstallInput {
+  userId: Id;
+  listingId: Id;
+  versionId: Id;
+  targetType: ResourceType;
+  idempotencyKey: string;
+}
+
+export interface ListingInstallDeps {
+  findAccessibleResources: (
+    principals: AclPrincipal[],
+    resourceType: string,
+    requiredPermBit: number,
+    resourceIds?: Types.ObjectId[],
+  ) => Promise<Types.ObjectId[]>;
+}
+
+export interface ListingInstallMethods {
+  /** The listing as the caller may install it: published, visible to them, with its approved version. */
+  getInstallableListing: (
+    id: Id,
+    viewer: { userId: string; principals: () => Promise<Principal[]> },
+  ) => Promise<InstallableResult>;
+  getInstall: (userId: Id, listingId: Id) => Promise<InstallRow | null>;
+  /** One batched read for a page: the installs among `listingIds` the user has, with their copies. */
+  getInstalledListingIds: (userId: Id, listingIds: Id[]) => Promise<InstalledRef[]>;
+  getInstallStatus: (userId: Id, listingId: Id) => Promise<InstallStatusRecord>;
+  /** Creates the row `pending` with its target id, or returns the user's existing one. */
+  beginInstall: (input: BeginInstallInput) => Promise<InstallRow>;
+  /**
+   * Moves a row to `state` when it is in one of `from`. Returns the row as it was, so the caller
+   * knows whether this call made the move; `null` means another writer got there first.
+   */
+  setInstallState: (params: {
+    id: Id;
+    state: InstallState;
+    from?: InstallState[];
+    versionId?: Id;
+    /** Moves the row to a new copy id, for a rebuild that cannot reuse the old one. */
+    targetId?: Id;
+    /** Applies only while the row still points at this copy id, so a stale worker cannot overwrite a successor. */
+    fromTargetId?: Id;
+    error?: { code: string };
+  }) => Promise<InstallRow | null>;
+  deleteInstall: (id: Id) => Promise<boolean>;
+  /**
+   * Removes every install row of a user (account erasure) and recounts the installs of the
+   * listings they were on. The copies themselves are the user's own data and go with the user.
+   */
+  deleteUserInstalls: (userId: Id) => Promise<number>;
+  /**
+   * Sets a listing's install count to the number of counted install rows, so an interrupted
+   * settle or uninstall is corrected by the next one. Writes only when the count changed, bumping
+   * `updatedAt` and, on a rise, `installsRaisedAt` for the popular walk. Returns the count.
+   */
+  recountListingInstalls: (listingId: Id) => Promise<number>;
+}
+
+/** Lost compare-and-set rounds a recount retries before settling for its last read. */
+const RECOUNT_ATTEMPTS = 5;
+const NOT_FOUND = { ok: false, error: { code: ListingErrorCodes.NOT_FOUND } } as const;
+
+export function createListingInstallMethods(
+  mongoose: typeof import('mongoose'),
+  deps: ListingInstallDeps,
+): ListingInstallMethods {
+  const Install = () => mongoose.models.Install as Model<IInstall>;
+  const Listing = () => mongoose.models.Listing as Model<IListing>;
+  const Version = () => mongoose.models.ListingVersion as Model<IListingVersion>;
+
+  async function getInstallableListing(
+    id: Id,
+    viewer: { userId: string; principals: () => Promise<Principal[]> },
+  ): Promise<InstallableResult> {
+    const listingId = toId(id);
+    if (!listingId) {
+      return NOT_FOUND;
+    }
+    const listing = await Listing()
+      .findOne(
+        { _id: listingId },
+        { kind: 1, state: 1, visibility: 1, ownerId: 1, card: 1, latestVersionId: 1 },
+      )
+      .lean<
+        Pick<IListing, 'kind' | 'state' | 'visibility' | 'ownerId' | 'card' | 'latestVersionId'> & {
+          _id: Types.ObjectId;
+        }
+      >();
+    if (!listing || listing.state !== 'published' || !listing.latestVersionId) {
+      return NOT_FOUND;
+    }
+    const open = listing.visibility === 'tenant' || listing.ownerId.toString() === viewer.userId;
+    const [version, allowed] = await Promise.all([
+      Version()
+        .findOne(
+          { _id: listing.latestVersionId, listingId, 'review.state': 'approved' },
+          { version: 1, payload: 1, capabilities: 1, files: 1 },
+        )
+        .lean<InstallableVersion>(),
+      open
+        ? true
+        : viewer
+            .principals()
+            .then(
+              async (principals) =>
+                (
+                  await deps.findAccessibleResources(
+                    toAcl(principals),
+                    ResourceType.LISTING,
+                    PermissionBits.VIEW,
+                    [listingId],
+                  )
+                ).length > 0,
+            ),
+    ]);
+    if (!version || !allowed) {
+      return NOT_FOUND;
+    }
+    const { kind, ownerId, card } = listing;
+    return { ok: true, value: { listing: { _id: listing._id, kind, ownerId, card }, version } };
+  }
+
+  async function getInstall(userId: Id, listingId: Id): Promise<InstallRow | null> {
+    const row = await Install().findOne({ userId, listingId }).lean<IInstall>();
+    return row && toRecord(row);
+  }
+
+  async function getInstalledListingIds(userId: Id, listingIds: Id[]): Promise<InstalledRef[]> {
+    if (listingIds.length === 0) {
+      return [];
+    }
+    const rows = await Install()
+      .find(
+        { userId, listingId: { $in: listingIds }, state: { $in: ['active', 'needs_auth'] } },
+        { listingId: 1, targetType: 1, targetId: 1 },
+      )
+      .lean<Array<Pick<IInstall, 'listingId' | 'targetType' | 'targetId'>>>();
+    return rows.map((row) => ({
+      listingId: row.listingId.toString(),
+      targetType: row.targetType,
+      targetId: row.targetId.toString(),
+    }));
+  }
+
+  async function getInstallStatus(userId: Id, listingId: Id): Promise<InstallStatusRecord> {
+    const [install, listing] = await Promise.all([
+      getInstall(userId, listingId),
+      Listing()
+        .findOne({ _id: listingId }, { state: 1, latestVersionId: 1, latestVersion: 1 })
+        .lean<Pick<IListing, 'state' | 'latestVersionId' | 'latestVersion'>>(),
+    ]);
+    const installed = install
+      ? await Version()
+          .findOne({ _id: install.versionId }, { version: 1 })
+          .lean<Pick<IListingVersion, 'version'>>()
+      : null;
+    const latest =
+      listing?.state === 'published' && listing.latestVersionId && listing.latestVersion
+        ? { _id: listing.latestVersionId.toString(), version: listing.latestVersion }
+        : undefined;
+    return { install, version: installed?.version, latest };
+  }
+
+  async function beginInstall(input: BeginInstallInput): Promise<InstallRow> {
+    const { userId, listingId, versionId, targetType, idempotencyKey } = input;
+    const existing = await getInstall(userId, listingId);
+    if (existing?.state === 'failed') {
+      const retried = await Install()
+        .findOneAndUpdate(
+          { _id: existing._id, state: 'failed' },
+          {
+            /** A fresh target: the failed attempt's id may still be held by a deleted copy, which would fail the retry on a duplicate key. The repair budget restarts with it. */
+            $set: {
+              state: 'pending',
+              versionId,
+              targetType,
+              idempotencyKey,
+              targetId: new Types.ObjectId(),
+              attempts: 1,
+            },
+            $unset: { error: '' },
+          },
+          { new: true },
+        )
+        .lean<IInstall>();
+      return (retried && toRecord(retried)) ?? (await getInstall(userId, listingId)) ?? existing;
+    }
+    if (existing) {
+      return existing;
+    }
+    try {
+      const created = await Install().create({
+        userId,
+        listingId,
+        versionId,
+        targetType,
+        targetId: new Types.ObjectId(),
+        state: 'pending',
+        idempotencyKey,
+        attempts: 1,
+      });
+      return toRecord(created.toObject() as IInstall);
+    } catch (error) {
+      if ((error as { code?: number }).code !== 11000) {
+        throw error;
+      }
+      const raced = await getInstall(userId, listingId);
+      if (!raced) {
+        throw error;
+      }
+      return raced;
+    }
+  }
+
+  async function setInstallState(params: {
+    id: Id;
+    state: InstallState;
+    from?: InstallState[];
+    versionId?: Id;
+    /** Moves the row to a new copy id, for a rebuild that cannot reuse the old one. */
+    targetId?: Id;
+    /** Applies only while the row still points at this copy id, so a stale worker cannot overwrite a successor. */
+    fromTargetId?: Id;
+    error?: { code: string };
+  }): Promise<InstallRow | null> {
+    const prev = await Install()
+      .findOneAndUpdate(
+        {
+          _id: params.id,
+          ...(params.from && { state: { $in: params.from } }),
+          ...(params.fromTargetId && { targetId: params.fromTargetId }),
+        },
+        {
+          $set: {
+            state: params.state,
+            ...(params.versionId && { versionId: params.versionId }),
+            ...(params.targetId && { targetId: params.targetId }),
+            ...(params.error && { error: params.error }),
+          },
+          ...(params.error ? {} : { $unset: { error: '' } }),
+        },
+        { new: false },
+      )
+      .lean<IInstall>();
+    return prev && toRecord(prev);
+  }
+
+  async function deleteInstall(id: Id): Promise<boolean> {
+    const result = await Install().deleteOne({ _id: id });
+    return result.deletedCount > 0;
+  }
+
+  async function deleteUserInstalls(userId: Id): Promise<number> {
+    /** The rows are the record of which listings need a recount, so they survive until it succeeds: they leave the counted states first, are recounted, and only then deleted, which lets a retried erasure find them again. */
+    await Install().updateMany(
+      { userId, state: { $in: [...COUNTED_INSTALL_STATES] } },
+      { $set: { state: 'failed' } },
+    );
+    const rows = await Install()
+      .find({ userId }, { listingId: 1 })
+      .lean<Array<Pick<IInstall, '_id' | 'listingId'>>>();
+    const listings = new Map<string, Types.ObjectId>();
+    for (const row of rows) {
+      listings.set(row.listingId.toString(), row.listingId);
+    }
+    /** Every listing is recounted even when one recount fails; the failure is then raised before any row is deleted. */
+    let failure: unknown;
+    for (const listingId of listings.values()) {
+      try {
+        await recountListingInstalls(listingId);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure) {
+      throw failure;
+    }
+    const result = await Install().deleteMany({ _id: { $in: rows.map((row) => row._id) } });
+    return result.deletedCount;
+  }
+
+  async function recountListingInstalls(listingId: Id): Promise<number> {
+    const id = toId(listingId);
+    if (!id) {
+      return 0;
+    }
+    let count = 0;
+    for (let attempt = 0; attempt < RECOUNT_ATTEMPTS; attempt++) {
+      /** The stored value is read before the count, so a count taken after it is never older than what the write is conditioned on. */
+      const listing = await Listing()
+        .findOne({ _id: id }, { stats: 1 })
+        .lean<Pick<IListing, 'stats'>>();
+      count = await Install().countDocuments({
+        listingId: id,
+        state: { $in: [...COUNTED_INSTALL_STATES] },
+      });
+      const known = listing?.stats?.installs ?? 0;
+      if (!listing || count === known) {
+        return count;
+      }
+      const now = new Date();
+      /** Conditional on the value read, so a slower recount cannot overwrite a newer one with its stale count. */
+      const result = await Listing().updateOne(
+        { _id: id, 'stats.installs': known === 0 ? { $in: [0, null] } : known },
+        {
+          $set: {
+            'stats.installs': count,
+            updatedAt: now,
+            /** A rise is what the popular walk's catch-up looks for. */
+            ...(count > known && { installsRaisedAt: now }),
+          },
+        },
+      );
+      /** A write is followed by another read and count: an overlapping recount that wrote the same value in between (A, B, A) would otherwise leave this stale count in place. */
+      if (result.modifiedCount > 0 && attempt === RECOUNT_ATTEMPTS - 1) {
+        return count;
+      }
+    }
+    return count;
+  }
+
+  return {
+    getInstallableListing,
+    getInstall,
+    getInstalledListingIds,
+    getInstallStatus,
+    beginInstall,
+    setInstallState,
+    deleteInstall,
+    deleteUserInstalls,
+    recountListingInstalls,
+  };
+}
