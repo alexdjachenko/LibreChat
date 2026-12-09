@@ -72,7 +72,11 @@ async function presentIds(
         );
         return group.filter((ref) => found.has(ref.targetId));
       }
-      const flags = await Promise.all(group.map((ref) => installer.exists(ref.targetId)));
+      const flags = await Promise.all(
+        group.map((ref) =>
+          installer.exists({ targetId: ref.targetId, userId, listingId: ref.listingId }),
+        ),
+      );
       return group.filter((_, i) => flags[i]);
     }),
   );

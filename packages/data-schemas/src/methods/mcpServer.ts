@@ -1,15 +1,17 @@
 import { nanoid } from 'nanoid';
+import { Types } from 'mongoose';
 import {
   ResourceType,
   PrincipalType,
   PermissionBits,
   normalizeServerName,
 } from 'librechat-data-provider';
-import type { Model, RootFilterQuery, Types } from 'mongoose';
 import type { MCPOptions } from 'librechat-data-provider';
+import type { Model, RootFilterQuery } from 'mongoose';
 import type { MCPServerDocument } from '../types';
 import { runAsSystem } from '~/config/tenantContext';
 import { permissionBitSupersets } from './aclEntry';
+import { createListingMethods } from './listing';
 import logger from '~/config/winston';
 
 const NORMALIZED_LIMIT_DEFAULT = 20;
@@ -87,9 +89,12 @@ export function createMCPServerMethods(
     config: MCPOptions;
     author: string | Types.ObjectId;
     reservedServerNames?: Iterable<string>;
+    listingId?: string | Types.ObjectId;
   }) => Promise<MCPServerDocument>;
   findMCPServerByServerName: (serverName: string) => Promise<MCPServerDocument | null>;
   findMCPServerByObjectId: (_id: string | Types.ObjectId) => Promise<MCPServerDocument | null>;
+  /** The marketplace-owned server of a listing, by the `listingId` it was created for. */
+  findMCPServerByListingId: (listingId: string) => Promise<MCPServerDocument | null>;
   getListMCPServersByIds: ({
     ids,
     otherParams,
@@ -123,6 +128,7 @@ export function createMCPServerMethods(
   findMCPServerViewerEntries: (serverId: string) => Promise<MCPServerViewerEntry[]>;
   findMCPServerViewerUserIds: (entries: MCPServerViewerPrincipal[]) => Promise<string[]>;
 } {
+  const { detachListingSources } = createListingMethods(mongoose);
   /**
    * Finds the next available server name by checking DB and reserved-name collisions.
    * If baseName is taken or reserved, returns baseName-2, baseName-3, etc.
@@ -206,6 +212,8 @@ export function createMCPServerMethods(
     config: MCPOptions;
     author: string | Types.ObjectId;
     reservedServerNames?: Iterable<string>;
+    /** Marks a server the marketplace materializes for a listing; see the schema field. */
+    listingId?: string | Types.ObjectId;
   }): Promise<MCPServerDocument> {
     const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
     let lastError: unknown;
@@ -230,6 +238,7 @@ export function createMCPServerMethods(
           normalizedServerName: normalizeServerName(serverName),
           config: data.config,
           author: data.author,
+          ...(data.listingId ? { listingId: data.listingId } : {}),
         });
 
         return newServer.toObject() as MCPServerDocument;
@@ -271,6 +280,16 @@ export function createMCPServerMethods(
    * @param _id - The MongoDB ObjectId
    * @returns The MCP server document or null
    */
+  async function findMCPServerByListingId(listingId: string): Promise<MCPServerDocument | null> {
+    if (!Types.ObjectId.isValid(listingId)) {
+      return null;
+    }
+    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
+    return MCPServer.findOne({
+      listingId: new Types.ObjectId(listingId),
+    }).lean<MCPServerDocument>();
+  }
+
   async function findMCPServerByObjectId(
     _id: string | Types.ObjectId,
   ): Promise<MCPServerDocument | null> {
@@ -430,7 +449,20 @@ export function createMCPServerMethods(
       { $setOnInsert: { name: serverName } },
       { upsert: true },
     );
-    return await MCPServer.findOneAndDelete({ serverName }).lean<MCPServerDocument>();
+    const deleted = await MCPServer.findOneAndDelete({ serverName }).lean<MCPServerDocument>();
+    if (deleted) {
+      await detachServerListings([deleted._id]);
+    }
+    return deleted;
+  }
+
+  /** A listing keeps its versions when its source server goes, but can no longer cut new ones. */
+  async function detachServerListings(ids: Array<string | Types.ObjectId>): Promise<void> {
+    try {
+      await detachListingSources(ResourceType.MCPSERVER, ids);
+    } catch (error) {
+      logger.error('[detachServerListings] Could not detach marketplace listings:', error);
+    }
   }
 
   /**
@@ -464,7 +496,11 @@ export function createMCPServerMethods(
 
     const userObjectId = new mongoose.Types.ObjectId(userId);
     const soleOwnedIds = await deps.getSoleOwnedResourceIds(userObjectId, ResourceType.MCPSERVER);
-    const authoredServers = await MCPServer.find({ author: userObjectId })
+    /** A marketplace server outlives its publishing author: installs keep using it. */
+    const authoredServers = await MCPServer.find({
+      author: userObjectId,
+      listingId: { $exists: false },
+    })
       .select('_id serverName')
       .lean<Array<{ _id: Types.ObjectId; serverName: string }>>();
     const migratedEntries =
@@ -605,6 +641,7 @@ export function createMCPServerMethods(
       ),
     );
     const result = await MCPServer.deleteMany({ _id: { $in: objectIds } });
+    await detachServerListings(objectIds);
     /** ACL entries are the retry discovery key for sole-owned servers, so they go last. */
     await mongoose.models.AclEntry.deleteMany({
       resourceType: ResourceType.MCPSERVER,
@@ -622,6 +659,7 @@ export function createMCPServerMethods(
     createMCPServer,
     findMCPServerByServerName,
     findMCPServerByObjectId,
+    findMCPServerByListingId,
     getListMCPServersByIds,
     getListMCPServersByNames,
     updateMCPServer,

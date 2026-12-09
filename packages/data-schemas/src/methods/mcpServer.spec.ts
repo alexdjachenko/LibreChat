@@ -689,6 +689,16 @@ describe('MCPServer Model Tests', () => {
       expect(await methods.findMCPServerByServerName(created.serverName)).toBeNull();
       expect(await methods.findUserErasableMCPServers(ownerId.toString())).toEqual([]);
     });
+
+    test('keeps a marketplace server when its publishing author is erased', async () => {
+      const authorId = new mongoose.Types.ObjectId();
+      await methods.createMCPServer({
+        config: { type: 'streamable-http', url: 'https://mcp.example.com/mcp', title: 'Shared' },
+        author: authorId,
+        listingId: new mongoose.Types.ObjectId(),
+      });
+      expect(await methods.findUserErasableMCPServers(authorId.toString())).toEqual([]);
+    });
   });
 
   describe('findMCPServerViewerUserIds', () => {

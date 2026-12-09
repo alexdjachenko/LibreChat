@@ -173,7 +173,8 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
     if (KEPT_STATES.includes(row.state)) {
       return row.state;
     }
-    const present = await installer.exists(targetId);
+    const target = { targetId, userId: base.user.id, listingId: row.listingId.toString() };
+    const present = await installer.exists(target);
     if (present && row.state !== 'pending') {
       /** An earlier attempt may have stopped between the row turning active and the count moving. */
       if (counted(row.state)) {
@@ -205,6 +206,8 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
       }
       current = 'pending';
       targetId = fresh;
+      /** Everything below, the failure cleanup included, works on the copy made under the new id. */
+      target.targetId = fresh;
     }
     const context: InstallContext = { ...base, targetId, version, held };
     /**
@@ -237,17 +240,16 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
     if (!outcome.ok) {
       if (!present || current === 'pending') {
         /** A copy that cannot be removed leaves the row `pending`, so the repair sweep retries the cleanup. */
-        const cleaned = await installer
-          .exists(targetId)
-          .then(async (left) => {
-            if (!left) {
-              return true;
-            }
-            /** A worker that lost the lease must not delete a copy its successor now owns. */
+        const cleaned = await Promise.resolve()
+          .then(async () => {
+            /** A worker whose lease lapsed removes nothing: the copy may be a successor's now. */
             if (!held()) {
               return false;
             }
-            await installer.remove(targetId);
+            /** A shared grant is revoked even when already gone: revoking also fences caches and connections. */
+            if (installer.sharedTarget || (await installer.exists(target))) {
+              await installer.remove(target);
+            }
             return true;
           })
           .catch((error) => {
@@ -314,9 +316,24 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
     kind,
   });
 
+  /** The install as the client sees it, with any fields its kind adds. */
+  async function describe(row: Row, version?: number, latest?: number): Promise<TListingInstall> {
+    const base = toInstall(row, version, latest);
+    const installer = deps.installers.forResource(row.targetType);
+    if (!base.installed || !installer?.describe) {
+      return base;
+    }
+    const extra = await installer.describe({
+      targetId: row.targetId,
+      userId: row.userId,
+      listingId: row.listingId,
+    });
+    return { ...base, ...extra };
+  }
+
   async function view(row: Row): Promise<TListingInstall> {
     const status = await db.getInstallStatus(row.userId, row.listingId);
-    return toInstall(status.install ?? row, status.version, status.latest?.version);
+    return describe(status.install ?? row, status.version, status.latest?.version);
   }
 
   return {
@@ -427,10 +444,17 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
           return { ok: true, value: await view(row) };
         }
         const target = row.targetId;
-        if (!(await installer.exists(target))) {
+        if (
+          !(await installer.exists({
+            targetId: target,
+            userId: caller.user.id,
+            listingId: row.listingId,
+          }))
+        ) {
           return fail(ListingErrorCodes.NOT_FOUND);
         }
-        if (!(await can(caller, row, PermissionBits.EDIT))) {
+        /** Copies are the user's own: editing them needs EDIT now. A shared target has no copy. */
+        if (!installer.sharedTarget && !(await can(caller, row, PermissionBits.EDIT))) {
           return fail(ListingErrorCodes.FORBIDDEN);
         }
         const files = (version.files ?? []).map(({ path, sha256 }) => ({ path, sha256 }));
@@ -501,10 +525,11 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
       if (!status.install) {
         return { installed: false, updateAvailable: false };
       }
-      const install = toInstall(status.install, status.version, status.latest?.version);
+      const install = await describe(status.install, status.version, status.latest?.version);
       const installer = deps.installers.forResource(status.install.targetType);
+      const target = { targetId: status.install.targetId, userId, listingId };
       /** A deleted copy is reported as not installed, so the client offers a reinstall; the row is left as is. */
-      if (install.installed && installer && !(await installer.exists(status.install.targetId))) {
+      if (install.installed && installer && !(await installer.exists(target))) {
         return { ...install, installed: false, updateAvailable: false };
       }
       return install;
@@ -521,24 +546,26 @@ export function createInstallService(deps: InstallServiceDeps): InstallService {
         if (!held()) {
           return fail(ListingErrorCodes.INSTALL_CONFLICT);
         }
+        const installer = deps.installers.forResource(row.targetType);
+        const target = { targetId: row.targetId, userId: caller.user.id, listingId: row.listingId };
         /**
-         * A copy the user can no longer delete is left alone: the install is untracked, the copy
-         * stays. A pending row's copy that has no grant yet is unfinished and always goes; one the
-         * installer already granted is the user's copy and needs DELETE like any other.
+         * A shared target (an MCP grant) is always revoked. A copy is deleted only while the user
+         * can still delete it; otherwise the install is untracked and the copy stays. A pending
+         * row's copy with no grant yet is unfinished and always goes; one already granted needs
+         * DELETE like any other.
          */
         const pending = row.state === 'pending';
-        const unfinished = pending && !(await can(caller, row, PermissionBits.VIEW));
-        if (
-          unfinished ||
-          ((options.deleteCopy || pending) && (await can(caller, row, PermissionBits.DELETE)))
-        ) {
-          const installer = deps.installers.forResource(row.targetType);
-          if (installer && (await installer.exists(row.targetId))) {
-            /** The lease can lapse during the awaits above: a successor's copy is not ours to delete. */
-            if (!held()) {
-              return fail(ListingErrorCodes.INSTALL_CONFLICT);
-            }
-            await installer.remove(row.targetId);
+        const removes =
+          installer?.sharedTarget === true ||
+          (pending && !(await can(caller, row, PermissionBits.VIEW))) ||
+          ((options.deleteCopy || pending) && (await can(caller, row, PermissionBits.DELETE)));
+        if (removes && installer) {
+          if (!held()) {
+            return fail(ListingErrorCodes.INSTALL_CONFLICT);
+          }
+          /** A grant is revoked even when it is already gone: revoking also fences caches and connections. */
+          if (installer.sharedTarget || (await installer.exists(target))) {
+            await installer.remove(target);
           }
         }
         /**

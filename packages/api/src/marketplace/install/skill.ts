@@ -370,7 +370,7 @@ export function createSkillInstaller(deps: SkillInstallDeps): MarketplaceInstall
   return {
     kind: 'skill',
     resourceType: ResourceType.SKILL,
-    async exists(targetId) {
+    async exists({ targetId }) {
       return (await deps.getSkillById(targetId)) != null;
     },
     async create(context) {
@@ -441,7 +441,7 @@ export function createSkillInstaller(deps: SkillInstallDeps): MarketplaceInstall
       }
       return sync(context);
     },
-    async remove(targetId) {
+    async remove({ targetId }) {
       const author = (await deps.getSkillById(targetId))?.author?.toString();
       /** The override goes first: a retry after a failure still finds the skill, and so its author. */
       if (author) {
