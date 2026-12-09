@@ -1,4 +1,9 @@
-import type { ListingCapability, ListingKind, TListingCard } from 'librechat-data-provider';
+import type {
+  ListingCapability,
+  ListingKind,
+  TListingCard,
+  TListingJob,
+} from 'librechat-data-provider';
 import type { ModerationResult } from '@librechat/data-schemas';
 
 /** Anything that prints as an id, so a driver id type fits without being named here. */
@@ -80,6 +85,11 @@ export interface ReviewItem {
   createdAt?: Date;
 }
 
+/** A takedown job as the jobs route reads it. */
+export interface JobItem extends Omit<TListingJob, 'updatedAt'> {
+  updatedAt?: Date;
+}
+
 /** The database methods the moderation routes call, in plain values. */
 export interface ModerationDb {
   getListing: (id: string) => Promise<ModerationListing | null>;
@@ -114,6 +124,13 @@ export interface ModerationDb {
     reason: string;
     note?: string;
   }) => Promise<ModerationResult<{ created: boolean }>>;
+  takedownListing: (params: {
+    listingId: string;
+    reason: string;
+    disableCopies: boolean;
+  }) => Promise<ModerationResult<{ jobId: string }>>;
+  getListingJobs: (id: string) => Promise<JobItem[]>;
+  retryListingJob: (id: string) => Promise<ModerationResult>;
   getListingAuthors: (ownerIds: string[]) => Promise<Map<string, { name?: string }>>;
   getVersionForReview: (versionId: string) => Promise<ReviewedVersion | null>;
   getListingBlob: (sha256: string) => Promise<string | null>;
