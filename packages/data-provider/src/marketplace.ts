@@ -169,6 +169,8 @@ export const marketplaceConfigSchema = z
         maxVersionsPerDay: z.number().int().min(1).max(10_000).default(20),
         /** Publish requests one user may send per minute, across all listings. */
         maxPerMinute: z.number().int().min(1).max(1_000).default(10),
+        /** Dry runs (previews) one user may send per minute, as a multiple of `maxPerMinute`. */
+        dryRunMultiple: z.number().int().min(1).max(100).default(5),
       })
       .strict()
       .prefault({}),
@@ -341,6 +343,8 @@ export const publishListingRequestSchema = z
     changelog: changelogSchema,
     /** Confirms the scan warnings the previous attempt listed. */
     acknowledgeWarnings: z.boolean().optional(),
+    /** Projects, filters and scans the source and answers with the preview; stores nothing. */
+    dryRun: z.boolean().optional(),
   })
   .strict();
 
@@ -350,6 +354,8 @@ export const publishVersionRequestSchema = z
     card: cardInputSchema.optional(),
     changelog: changelogSchema,
     acknowledgeWarnings: z.boolean().optional(),
+    /** See `publishListingRequestSchema`. */
+    dryRun: z.boolean().optional(),
   })
   .strict();
 
@@ -371,6 +377,20 @@ export interface TPublishListingResponse {
   reviewState: ListingReviewState;
   listingState: ListingState;
   capabilities: ListingCapability[];
+  warnings: TListingScanFinding[];
+}
+
+/** The answer to a dry run: what would be published, nothing stored. */
+export interface TPublishPreview {
+  dryRun: true;
+  /** The card the version would carry: the author's fields over the stored or derived ones. */
+  card: TListingCard;
+  /** The projected payload, as the scan and the moderator will see it. */
+  payload: Record<string, unknown>;
+  capabilities: ListingCapability[];
+  /** The files the version would carry: path and size in bytes, never their content. */
+  files: Array<{ path: string; size: number }>;
+  /** Findings the author must acknowledge to publish; hard blocks fail the request instead. */
   warnings: TListingScanFinding[];
 }
 

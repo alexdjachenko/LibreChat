@@ -156,6 +156,31 @@ describe('publishing a prompt', () => {
     expect(listing?.nameTokens).toContain('release');
   });
 
+  it('answers a dry run with the preview and stores nothing', async () => {
+    const result = await inTenant(async () => {
+      const id = await createSkill(
+        { frontmatter: { 'allowed-tools': ['Read'] } },
+        { 'notes/guide.md': 'hello' },
+      );
+      return service.first(context(), { source: { type: 'skill', id }, dryRun: true });
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      preview: {
+        dryRun: true,
+        card: expect.objectContaining({ name: expect.any(String) }),
+        capabilities: expect.arrayContaining(['allowedTools:Read']),
+        files: [{ path: 'notes/guide.md', size: 5 }],
+      },
+    });
+    const counts = await inTenant(async () => ({
+      listings: await mongoose.models.Listing.countDocuments(),
+      versions: await mongoose.models.ListingVersion.countDocuments(),
+    }));
+    expect(counts).toEqual({ listings: 0, versions: 0 });
+    expect(grants).toEqual([]);
+  });
+
   it('answers 409 with the existing listing for a second publish of the same source', async () => {
     const result = await inTenant(async () => {
       const id = await createPrompt();
@@ -167,7 +192,7 @@ describe('publishing a prompt', () => {
       ok: false,
       error: {
         code: ListingErrorCodes.ALREADY_LISTED,
-        listingId: result.firstResult.ok ? result.firstResult.value.listingId : '',
+        listingId: 'value' in result.firstResult ? result.firstResult.value.listingId : '',
       },
     });
   });
@@ -218,7 +243,7 @@ describe('publishing a skill', () => {
         { 'notes.md': 'plain notes' },
       );
       const first = await publish(id);
-      const listingId = first.ok ? first.value.listingId : '';
+      const listingId = 'value' in first ? first.value.listingId : '';
       const update = async (fields: Record<string, unknown>) => {
         await mongoose.models.Skill.updateOne({ _id: id }, { $set: fields });
         return service.next(context(), listingId, {});
@@ -282,7 +307,7 @@ describe('publishing a skill', () => {
     const { outcome, stored } = await inTenant(async () => {
       const id = await createSkill();
       const first = await publish(id);
-      const listingId = first.ok ? first.value.listingId : '';
+      const listingId = 'value' in first ? first.value.listingId : '';
       await mongoose.models.ListingVersion.deleteMany({ listingId });
       return {
         outcome: await service.next(context(), listingId, {}),
@@ -393,7 +418,7 @@ describe('limits and boundaries', () => {
       const a = await createPrompt('First prompt');
       const b = await createPrompt('Second prompt');
       const created = await service.first(context(), { source: { type: 'promptGroup', id: a } });
-      const listingId = created.ok ? created.value.listingId : '';
+      const listingId = 'value' in created ? created.value.listingId : '';
       return {
         second: await service.first(context(), { source: { type: 'promptGroup', id: b } }),
         version2: await service.next(context(), listingId, {}),
@@ -430,7 +455,7 @@ describe('limits and boundaries', () => {
     const state = await inTenant(async () => {
       const id = await createPrompt();
       const created = await service.first(context(), { source: { type: 'promptGroup', id } });
-      return { id, listingId: created.ok ? created.value.listingId : '' };
+      return { id, listingId: 'value' in created ? created.value.listingId : '' };
     });
     const foreign = await inTenant(
       async () => ({
