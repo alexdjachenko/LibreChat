@@ -181,6 +181,8 @@ jest.mock('~/server/services/ApiKeys/grants', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  createMarketplaceAwareAgentLoader: (...args) =>
+    jest.requireActual('@librechat/api').createMarketplaceAwareAgentLoader(...args),
   isGranted: (...args) => mockIsGranted(...args),
   collectModelBoundAgentFiles: (...args) =>
     jest.requireActual('@librechat/api').collectModelBoundAgentFiles(...args),

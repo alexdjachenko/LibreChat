@@ -34,6 +34,7 @@ import { getAgentInferencePolicy } from '~/agents/input';
 import { getCustomEndpointConfig } from '~/app/config';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { mapWithConcurrency } from '~/utils/promise';
+import { withoutDisabledCopy } from './load';
 
 const { mcp_all, mcp_delimiter } = Constants;
 
@@ -252,6 +253,7 @@ export async function loadAddedAgent(
     if (!agent) {
       agent = await deps.getAgent({ id: conversation.agent_id });
     }
+    agent = withoutDisabledCopy(agent);
     if (!agent) {
       logger.warn(`[loadAddedAgent] Agent ${conversation.agent_id} not found`);
       return null;

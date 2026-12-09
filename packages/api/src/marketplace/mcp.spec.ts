@@ -165,6 +165,7 @@ describe('MCP installs', () => {
     });
     const outcome = await installer.create({
       listingId,
+      installDependency: async () => ({ state: 'unavailable' }),
       targetId: new Types.ObjectId().toString(),
       user: { id: 'u-1' },
       req: {} as never,
@@ -194,6 +195,7 @@ describe('MCP installs', () => {
       user: { id: 'u-1' },
       req: {} as never,
       version: { id: versionId, version: 2, files: [], payload },
+      installDependency: async () => ({ state: 'unavailable' }),
     });
     expect(outcome).toEqual({ ok: false, code: ListingErrorCodes.SERVER_UNAVAILABLE });
   });
@@ -215,6 +217,7 @@ describe('MCP installs', () => {
       user: { id: 'u-1' },
       req: {} as never,
       version: { id: versionId, version: 2, files: [], payload: { ...payload, apiKey: {} } },
+      installDependency: async () => ({ state: 'unavailable' }),
     });
     expect(outcome).toEqual({ ok: true, needsAuth: true });
   });

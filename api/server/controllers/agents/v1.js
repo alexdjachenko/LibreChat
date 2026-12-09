@@ -1,4 +1,3 @@
-const { load } = require('js-yaml');
 const fs = require('fs').promises;
 const { nanoid } = require('nanoid');
 const { logger } = require('@librechat/data-schemas');
@@ -33,8 +32,7 @@ const {
   resolveDuplicateToolResources,
   stripFileIdsFromToolResources,
   inspectContent,
-  inspectContentWithTraversal,
-  extractActionContent,
+  checkActionContent,
   extractFileContent,
   hasActiveFileFieldPolicy,
   contentFilterBlockResponse,
@@ -70,9 +68,6 @@ const {
   EModelEndpoint,
   FileSources,
   removeCodeExecutionCaller,
-  hasActivePiiFields,
-  hasActivePiiPatterns,
-  openapiToFunction,
 } = require('librechat-data-provider');
 const {
   findPubliclyAccessibleResources,
@@ -111,65 +106,12 @@ const escapeRegex = (str = '') => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const hasEditBit = (permission) => (permission & PermissionBits.EDIT) === PermissionBits.EDIT;
 
 const blockFilteredActionContent = (req, res, actions) => {
-  const filters = req.config?.filters;
-  const actionPolicyActive = hasActivePiiPatterns(filters?.actionMetadata?.pii);
-  const definitionPolicyActive = hasActivePiiPatterns(filters?.agentInstructions?.pii);
-  const toolPolicyActive = hasActivePiiFields(filters?.toolArguments?.pii, ['name', 'arguments']);
-  if (
-    (!actionPolicyActive && !definitionPolicyActive && !toolPolicyActive) ||
-    actions.length === 0
-  ) {
+  const check = checkActionContent(actions, req.config?.filters);
+  if (check.ok) {
     return false;
   }
-  const filterableActions = actions.map((action) => {
-    const rawSpec = action.metadata?.raw_spec;
-    if (typeof rawSpec !== 'string') {
-      return action;
-    }
-    let spec;
-    try {
-      spec = JSON.parse(rawSpec);
-    } catch {
-      try {
-        spec = load(rawSpec);
-      } catch {
-        return action;
-      }
-    }
-    if (
-      spec == null ||
-      typeof spec !== 'object' ||
-      !Array.isArray(spec.servers) ||
-      !spec.servers[0]?.url ||
-      spec.paths == null ||
-      typeof spec.paths !== 'object' ||
-      Object.keys(spec.paths).length === 0
-    ) {
-      return action;
-    }
-    try {
-      const { functionSignatures } = openapiToFunction(spec);
-      return { ...action, functions: functionSignatures };
-    } catch {
-      return action;
-    }
-  });
-  let traversalError;
-  for (const action of filterableActions) {
-    const inspection = inspectContentWithTraversal(() => extractActionContent(action), {
-      filters,
-    });
-    if (inspection.finding != null) {
-      res.status(400).json(contentFilterBlockResponse(inspection.finding));
-      return true;
-    }
-    traversalError ??= inspection.traversalError ?? undefined;
-  }
-  if (traversalError != null) {
-    res.status(traversalError.statusCode).json(traversalError.body);
-    return true;
-  }
-  return false;
+  res.status(check.error.status).json(check.error.body);
+  return true;
 };
 
 /** Binds the request's filters, user and file lookup to the shared agent content check. */
@@ -672,12 +614,14 @@ const getAgentToolFilterDeps = (req, mcpPermissionContext) => ({
  * Runs the shared creation service with this request's user, config and CJS collaborators.
  * @param {ServerRequest} req
  * @param {unknown} input - Agent create payload.
+ * @param {Record<string, unknown>} [fixed] - Server-owned fields merged over the validated record.
  */
-const createAgentForRequest = (req, input) =>
+const createAgentForRequest = (req, input, fixed) =>
   createAgent(input, {
     user: req.user,
     config: req.config,
     request: req,
+    fixed,
     deps: {
       createAgent: (agentData) => db.createAgent(agentData).then(toCreatedAgent),
       getFiles: (filter, sort, select) => db.getFiles(filter, sort, select),
