@@ -18,6 +18,7 @@ import type {
 } from '~/types';
 import { getTenantId, scopedCacheKey, SYSTEM_TENANT_ID } from '~/config/tenantContext';
 import { isValidObjectIdString } from '~/utils/objectId';
+import { createListingMethods } from './listing';
 import { escapeRegExp } from '~/utils/string';
 import logger from '~/config/winston';
 
@@ -186,6 +187,12 @@ export function createPromptMethods(
 ): PromptMethods {
   const { getSoleOwnedResourceIds } = deps;
   const { ObjectId } = mongoose.Types;
+  const { detachListingSources } = createListingMethods(mongoose);
+
+  /** A listing keeps its versions when its source goes, but can no longer cut new ones. A failure propagates so the caller retries before the ACL retry keys go. */
+  async function detachPromptListings(ids: Array<string | Types.ObjectId>): Promise<void> {
+    await detachListingSources(ResourceType.PROMPTGROUP, ids);
+  }
 
   /**
    * Batch-fetches production prompts for an array of prompt groups
@@ -362,6 +369,7 @@ export function createPromptMethods(
     }
 
     await Prompt.deleteMany(groupQuery);
+    await detachPromptListings([_id]);
 
     try {
       await deps.removeAllPermissions({
@@ -1072,6 +1080,7 @@ export function createPromptMethods(
       /** ACL entries are the retry discovery key for sole-owned groups, so they go last. */
       await Prompt.deleteMany({ groupId: { $in: allGroupIdsToDelete } });
       await PromptGroup.deleteMany({ _id: { $in: allGroupIdsToDelete } });
+      await detachPromptListings(allGroupIdsToDelete);
       await AclEntry.deleteMany({
         resourceType: ResourceType.PROMPTGROUP,
         resourceId: { $in: allGroupIdsToDelete },

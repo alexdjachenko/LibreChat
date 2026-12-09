@@ -185,6 +185,8 @@ export const DynamicQueryKeys = {
 } as const;
 
 export enum MutationKeys {
+  publishListing = 'publishListing',
+  publishListingVersion = 'publishListingVersion',
   resumeFixedSchedule = 'resumeFixedSchedule',
   stopFixedSchedule = 'stopFixedSchedule',
   discordBindingChange = 'discordBindingChange',
