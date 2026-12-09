@@ -613,8 +613,11 @@ export type CreateSkillInput = {
   /** A 24-hex string is accepted and converted to an ObjectId here. */
   author: Types.ObjectId | string;
   authorName: string;
-  source?: 'inline' | 'github' | 'notion';
+  source?: 'inline' | 'github' | 'notion' | 'marketplace';
   sourceMetadata?: Record<string, unknown>;
+  /** A pre-allocated id, so a retried create is the same skill. */
+  _id?: Types.ObjectId | string;
+  marketplace?: { listingId: Types.ObjectId | string };
   /**
    * When `true`, the skill is auto-primed into every turn. Callers pass this
    * through alongside `frontmatter` so the boolean lands on both the indexed
@@ -632,7 +635,7 @@ export type UpdateSkillInput = {
   frontmatter?: Record<string, unknown>;
   category?: string;
   alwaysApply?: boolean;
-  source?: 'inline' | 'github' | 'notion';
+  source?: 'inline' | 'github' | 'notion' | 'marketplace';
   sourceMetadata?: Record<string, unknown>;
 };
 
@@ -1023,6 +1026,8 @@ export function createSkillMethods(
 ): {
   createSkill: (data: CreateSkillInput) => Promise<CreateSkillResult>;
   getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  /** The ids among `ids` of skills that are not being deleted, in one query. */
+  getExistingSkillIds: (ids: string[]) => Promise<string[]>;
   getSkillByName: (
     name: string,
     accessibleIds: Types.ObjectId[],
@@ -1235,6 +1240,8 @@ export function createSkillMethods(
 
     const derived = deriveStructuredFrontmatterFields(frontmatter);
     const doc = await Skill.create({
+      ...(data._id ? { _id: data._id } : {}),
+      ...(data.marketplace ? { marketplace: data.marketplace } : {}),
       name: data.name,
       displayTitle: data.displayTitle,
       description: data.description,
@@ -1272,6 +1279,19 @@ export function createSkillMethods(
     const Skill = mongoose.models.Skill as Model<ISkillDocument>;
     const doc = await Skill.findOne({ _id: id, deletingAt: { $exists: false } }).lean();
     return (doc as unknown as (ISkill & { _id: Types.ObjectId }) | null) ?? null;
+  }
+
+  async function getExistingSkillIds(ids: string[]): Promise<string[]> {
+    const valid = ids.filter(isValidObjectIdString);
+    if (valid.length === 0) {
+      return [];
+    }
+    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
+    const found = await Skill.find(
+      { _id: { $in: valid }, deletingAt: { $exists: false } },
+      { _id: 1 },
+    ).lean();
+    return found.map((skill) => skill._id.toString());
   }
 
   async function getSkillByName(
@@ -1312,6 +1332,7 @@ export function createSkillMethods(
         name,
         _id: { $in: accessibleIds },
         deletingAt: { $exists: false },
+        'marketplace.disabled': { $ne: true },
       })
         .sort({ updatedAt: -1 })
         .lean();
@@ -1326,6 +1347,7 @@ export function createSkillMethods(
       name,
       _id: { $in: accessibleIds },
       deletingAt: { $exists: false },
+      'marketplace.disabled': { $ne: true },
     })
       .sort({ updatedAt: -1 })
       .lean()) as unknown as Array<ISkill & { _id: Types.ObjectId }>;
@@ -1397,7 +1419,7 @@ export function createSkillMethods(
          still called below as defensive code; it short-circuits when
          `frontmatter` is undefined. */
       .select(
-        'name displayTitle description category author authorName version source sourceMetadata fileCount alwaysApply tenantId disableModelInvocation userInvocable allowedTools createdAt updatedAt',
+        'name displayTitle description category author authorName version source sourceMetadata fileCount alwaysApply tenantId disableModelInvocation userInvocable allowedTools marketplace createdAt updatedAt',
       )
       .lean();
 
@@ -1440,6 +1462,7 @@ export function createSkillMethods(
       _id: { $in: params.accessibleIds },
       alwaysApply: true,
       deletingAt: { $exists: false },
+      'marketplace.disabled': { $ne: true },
     };
     const cursor = decodeCursor(params.cursor);
 
@@ -2179,6 +2202,7 @@ export function createSkillMethods(
   return {
     createSkill,
     getSkillById,
+    getExistingSkillIds,
     getSkillByName,
     getAuthorSkillByName,
     listSkillsByAccess,

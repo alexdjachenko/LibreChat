@@ -2,8 +2,9 @@ import { Types } from 'mongoose';
 import { ResourceType, PermissionBits, ListingErrorCodes } from 'librechat-data-provider';
 import type { InstallState } from 'librechat-data-provider';
 import type { Model } from 'mongoose';
+import type { IUser, IInstall, IListing, IListingVersion } from '~/types';
 import type { AclPrincipal, ListingPrincipal } from './listingBrowse';
-import type { IInstall, IListing, IListingVersion } from '~/types';
+import { filterExistingSkillIds } from './skill';
 import { toAcl } from './listingBrowse';
 
 type Id = string | Types.ObjectId;
@@ -122,6 +123,19 @@ export interface ListingInstallMethods {
    * `updatedAt` and, on a rise, `installsRaisedAt` for the popular walk. Returns the count.
    */
   recountListingInstalls: (listingId: Id) => Promise<number>;
+  /**
+   * Sets one skill override unless it would add an entry past `limit`; returns whether it was written.
+   * Overrides of skills that no longer exist do not count: at the limit they are pruned first.
+   */
+  setSkillState: (
+    userId: Id,
+    skillId: Id,
+    active: boolean,
+    limit: number,
+    keep?: (skillId: string) => boolean,
+  ) => Promise<boolean>;
+  /** Drops one skill override, so a removed copy no longer counts toward the limit. */
+  unsetSkillState: (userId: Id, skillId: Id) => Promise<void>;
 }
 
 /** Lost compare-and-set rounds a recount retries before settling for its last read. */
@@ -387,6 +401,56 @@ export function createListingInstallMethods(
     return count;
   }
 
+  async function setSkillState(
+    userId: Id,
+    skillId: Id,
+    active: boolean,
+    limit: number,
+    keep?: (skillId: string) => boolean,
+  ): Promise<boolean> {
+    const User = mongoose.models.User as Model<IUser>;
+    const key = `skillStates.${skillId}`;
+    const write = async (): Promise<boolean> => {
+      const { matchedCount } = await User.updateOne(
+        {
+          _id: userId,
+          $or: [
+            { [key]: { $exists: true } },
+            {
+              $expr: {
+                $lt: [{ $size: { $objectToArray: { $ifNull: ['$skillStates', {}] } } }, limit],
+              },
+            },
+          ],
+        },
+        { $set: { [key]: active } },
+      );
+      return matchedCount > 0;
+    };
+    if (await write()) {
+      return true;
+    }
+    const user = await User.findById(userId, { skillStates: 1 }).lean<{
+      skillStates?: Record<string, boolean>;
+    }>();
+    const ids = Object.keys(user?.skillStates ?? {});
+    const live = new Set(await filterExistingSkillIds(mongoose, ids, keep));
+    const orphans = ids.filter((id) => !live.has(id.toLowerCase()));
+    if (orphans.length === 0) {
+      return false;
+    }
+    await User.updateOne(
+      { _id: userId },
+      { $unset: Object.fromEntries(orphans.map((id) => [`skillStates.${id}`, ''])) },
+    );
+    return write();
+  }
+
+  async function unsetSkillState(userId: Id, skillId: Id): Promise<void> {
+    const User = mongoose.models.User as Model<IUser>;
+    await User.updateOne({ _id: userId }, { $unset: { [`skillStates.${skillId}`]: '' } });
+  }
+
   return {
     getInstallableListing,
     getInstall,
@@ -397,5 +461,7 @@ export function createListingInstallMethods(
     deleteInstall,
     deleteUserInstalls,
     recountListingInstalls,
+    setSkillState,
+    unsetSkillState,
   };
 }

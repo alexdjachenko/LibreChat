@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Alert } from '@librechat/client';
 import { LockKeyhole } from 'lucide-react';
 import { FormProvider } from 'react-hook-form';
+import { isUserEditableSkillSource } from 'librechat-data-provider';
 import type { TSkill } from 'librechat-data-provider';
 import {
   WorkspaceActions,
@@ -219,7 +220,7 @@ function SkillForm({
                       key={openFile}
                       skillId={skill._id}
                       path={openFile}
-                      canEdit={permissions.canEdit && skill.source === 'inline'}
+                      canEdit={permissions.canEdit && isUserEditableSkillSource(skill.source)}
                       onBack={() => f.setFile(null)}
                     />
                   ) : (
